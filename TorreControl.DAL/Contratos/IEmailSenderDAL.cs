@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace TorreControl.DAL
 {
@@ -15,5 +16,13 @@ namespace TorreControl.DAL
         /// <param name="asunto"></param>
         /// <param name="cuerpoHtml"></param>
         void EnviarCorreo(string destinatario, string asunto, string cuerpoHtml);
+
+        /// <summary>
+        /// Envía un único correo HTML con todos los destinatarios indicados en "Para"
+        /// </summary>
+        /// <param name="destinatarios">Correos de los destinatarios (sin vacíos ni repetidos)</param>
+        /// <param name="asunto"></param>
+        /// <param name="cuerpoHtml"></param>
+        void EnviarCorreo(IEnumerable<string> destinatarios, string asunto, string cuerpoHtml);
     }
 }

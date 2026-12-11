@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Configuration;
+using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
@@ -25,26 +27,48 @@ namespace TorreControl.DAL
         /// <param name="cuerpoHtml"></param>
         public void EnviarCorreo(string destinatario, string asunto, string cuerpoHtml)
         {
-            EnviarCorreoAsync(destinatario, asunto, cuerpoHtml).GetAwaiter().GetResult();
+            EnviarCorreoAsync(new List<string> { destinatario }, asunto, cuerpoHtml).GetAwaiter().GetResult();
+        }
+
+        /// <summary>
+        /// Envía un único correo HTML por Microsoft Graph con todos los destinatarios en "Para"
+        /// (un solo mensaje por alerta, pedido de gerencia)
+        /// </summary>
+        /// <param name="destinatarios">Correos de los destinatarios</param>
+        /// <param name="asunto">Asunto del correo</param>
+        /// <param name="cuerpoHtml">Cuerpo del correo en HTML</param>
+        public void EnviarCorreo(IEnumerable<string> destinatarios, string asunto, string cuerpoHtml)
+        {
+            EnviarCorreoAsync(destinatarios, asunto, cuerpoHtml).GetAwaiter().GetResult();
         }
 
         /// <summary>
         /// Versión asíncrona del envío: valida remitente y destinatario, obtiene el token de Graph y
         /// hace el POST a sendMail. Lanza excepción si falta configuración o Graph responde con error
         /// </summary>
-        /// <param name="destinatario">Correo del único destinatario</param>
+        /// <param name="destinatarios">Correos de los destinatarios (se descartan vacíos y repetidos)</param>
         /// <param name="asunto">Asunto del correo</param>
         /// <param name="cuerpoHtml">Cuerpo del correo en HTML</param>
         /// <returns>Tarea que completa cuando Graph acepta el envío</returns>
-        private static async Task EnviarCorreoAsync(string destinatario, string asunto, string cuerpoHtml)
+        private static async Task EnviarCorreoAsync(IEnumerable<string> destinatarios, string asunto, string cuerpoHtml)
         {
             var remitente = ConfigurationManager.AppSettings["GraphMailRemitente"];
 
             if (string.IsNullOrWhiteSpace(remitente))
                 throw new ConfigurationErrorsException("Falta la clave GraphMailRemitente en la configuración.");
 
-            if (string.IsNullOrWhiteSpace(destinatario))
-                throw new ArgumentException("El destinatario es obligatorio.", "destinatario");
+            var lista = (destinatarios ?? new List<string>())
+                .Where(d => !string.IsNullOrWhiteSpace(d))
+                .Select(d => d.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            if (lista.Count == 0)
+                throw new ArgumentException("El destinatario es obligatorio.", "destinatarios");
+
+            var toRecipients = new JArray();
+            foreach (var d in lista)
+                toRecipients.Add(new JObject { { "emailAddress", new JObject { { "address", d } } } });
 
             string token = await GraphAuthHelper.ObtenerAccessTokenAsync().ConfigureAwait(false);
 
@@ -57,8 +81,7 @@ namespace TorreControl.DAL
                         // y mostrar el nombre del buzón; si pasa, usar un buzón propio de Torre Control
                         { "from", new JObject { { "emailAddress", new JObject { { "name", "Torre Control Frusan" }, { "address", remitente } } } } },
                         { "body", new JObject { { "contentType", "HTML" }, { "content", cuerpoHtml } } },
-                        { "toRecipients", new JArray(
-                            new JObject { { "emailAddress", new JObject { { "address", destinatario } } } }) }
+                        { "toRecipients", toRecipients }
                     }
                 },
                 { "saveToSentItems", true }

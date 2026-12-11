@@ -170,7 +170,7 @@ namespace TorreControl.BLL
                         body.AppendFormat("Tarea: {0}{1}", nombreTarea, Environment.NewLine);
                         body.AppendFormat("Error: {0}", descripcionConOrigen);
 
-                        this.spWtspSendMessageDAL.EnviarMensajeWhatsapp(grupoIdEmergencia, body.ToString());
+                        EnviarWhatsappChipTorreControl(grupoIdEmergencia, body.ToString(), false);
                     }
                 }
             }
@@ -199,7 +199,30 @@ namespace TorreControl.BLL
         }
 
         /// <summary>
-        /// Envía el mensaje al grupo único WhatsApp Torre de Control mediante el SP SpWtspSendMessage,
+        /// Punto único de envío de WhatsApp de la Torre de Control: todo mensaje (grupo, responsables y
+        /// emergencia) debe salir por el chip 3 dedicado. Si existen las claves instanciaWhatsappGrupoTorreControl
+        /// y tokenWhatsappGrupoTorreControl en appSettings se usa SpWtspSendMessageEx; si faltan, se mantiene el
+        /// SP original SpWtspSendMessage (comportamiento anterior, chip 1-2). Los envíos individuales y de
+        /// emergencia (esGrupoTorre = false) solo usan el chip 3 si además appSettings
+        /// whatsappChip3Individuales = "1" (interruptor para activarlo tras probarlo; el grupo no depende de él)
+        /// </summary>
+        /// <param name="destino">ID de grupo (xxxx@g.us) o teléfono del responsable</param>
+        /// <param name="mensaje">Texto ya armado del mensaje a enviar</param>
+        /// <param name="esGrupoTorre">True si el destino es el grupo Torre de Control (comportamiento ya en producción)</param>
+        private void EnviarWhatsappChipTorreControl(string destino, string mensaje, bool esGrupoTorre)
+        {
+            var instancia = ConfigurationManager.AppSettings["instanciaWhatsappGrupoTorreControl"];
+            var token = ConfigurationManager.AppSettings["tokenWhatsappGrupoTorreControl"];
+            bool chip3Habilitado = esGrupoTorre || ConfigurationManager.AppSettings["whatsappChip3Individuales"] == "1";
+
+            if (chip3Habilitado && !string.IsNullOrEmpty(instancia) && !string.IsNullOrEmpty(token))
+                this.spWtspSendMessageDAL.EnviarMensajeWhatsappEx(instancia, token, destino, mensaje);
+            else
+                this.spWtspSendMessageDAL.EnviarMensajeWhatsapp(destino, mensaje);
+        }
+
+        /// <summary>
+        /// Envía el mensaje al grupo único WhatsApp Torre de Control (por el chip 3 vía EnviarWhatsappChipTorreControl),
         /// solo si el tipo de alerta tiene habilitada la publicación al grupo (PublicaGrupoWzap)
         /// </summary>
         /// <param name="tipoAlerta">Datos del tipo de alerta (define si corresponde publicar al grupo)</param>
@@ -216,15 +239,7 @@ namespace TorreControl.BLL
                 if (string.IsNullOrEmpty(grupoId))
                     return;
 
-                // Grupo nuevo (instancia propia): si hay instancia y token en config se usa SpWtspSendMessageEx;
-                // si faltan, se mantiene el SP original (comportamiento anterior)
-                var instancia = ConfigurationManager.AppSettings["instanciaWhatsappGrupoTorreControl"];
-                var token = ConfigurationManager.AppSettings["tokenWhatsappGrupoTorreControl"];
-
-                if (!string.IsNullOrEmpty(instancia) && !string.IsNullOrEmpty(token))
-                    this.spWtspSendMessageDAL.EnviarMensajeWhatsappEx(instancia, token, grupoId, mensaje);
-                else
-                    this.spWtspSendMessageDAL.EnviarMensajeWhatsapp(grupoId, mensaje);
+                EnviarWhatsappChipTorreControl(grupoId, mensaje, true);
             }
             catch (Exception ex)
             {
@@ -260,7 +275,7 @@ namespace TorreControl.BLL
 
                     try
                     {
-                        this.spWtspSendMessageDAL.EnviarMensajeWhatsapp(telefono, mensaje);
+                        EnviarWhatsappChipTorreControl(telefono, mensaje, false);
                     }
                     catch (Exception ex)
                     {
@@ -335,7 +350,7 @@ namespace TorreControl.BLL
         }
 
         /// <summary>
-        /// Envía el correo individualmente a cada responsable activo del tipo de alerta, solo si el tipo
+        /// Envía un único correo con todos los responsables activos del tipo de alerta en "Para", solo si el tipo
         /// tiene habilitado el envío de correo a responsables (AlertaResponsableEmail) y tiene responsables
         /// con email asociado. Se invoca desde IngresarAlerta y envía por Microsoft Graph (EmailSenderDAL).
         /// </summary>
@@ -354,20 +369,31 @@ namespace TorreControl.BLL
                 if (responsables == null || responsables.Count == 0)
                     return;
 
+                // Un solo correo por alerta con todos los responsables en "Para" (pedido de gerencia, 11/12/2026)
+                var destinatarios = new List<string>();
+                var vistos = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
                 foreach (var responsable in responsables)
                 {
-                    if (string.IsNullOrEmpty(responsable.Email))
+                    if (string.IsNullOrWhiteSpace(responsable.Email))
                         continue;
 
-                    try
-                    {
-                        this.emailSenderDAL.EnviarCorreo(responsable.Email, asunto, cuerpoHtml);
-                    }
-                    catch (Exception ex)
-                    {
-                        // No interrumpir el envío al resto de responsables por la falla de uno; se deja registro en el log
-                        RegistrarLogError(tipoAlerta.Codigo, string.Format("Falla al enviar correo a {0} ({1}): {2}", responsable.Nombre, responsable.Email, ex.Message), false, "NotificarEmailResponsable");
-                    }
+                    var email = responsable.Email.Trim();
+                    if (vistos.Add(email))
+                        destinatarios.Add(email);
+                }
+
+                if (destinatarios.Count == 0)
+                    return;
+
+                try
+                {
+                    this.emailSenderDAL.EnviarCorreo(destinatarios, asunto, cuerpoHtml);
+                    System.Diagnostics.Trace.WriteLine(string.Format("[CorreoUnico v1] {0}: 1 correo a {1} destinatarios", tipoAlerta.Codigo, destinatarios.Count));
+                }
+                catch (Exception ex)
+                {
+                    RegistrarLogError(tipoAlerta.Codigo, string.Format("[CorreoUnico v1] Falla al enviar correo único a {0}: {1}", string.Join(", ", destinatarios), ex.Message), false, "NotificarEmailResponsable");
                 }
             }
             catch (Exception ex)
