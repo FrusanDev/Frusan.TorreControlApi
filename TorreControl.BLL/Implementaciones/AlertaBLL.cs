@@ -17,6 +17,17 @@ namespace TorreControl.BLL
         private IRegistroLogEventoErrorDAL registroLogEventoErrorDAL;
         private IEmailSenderDAL emailSenderDAL;
 
+        // Control de frecuencia del log de estado de la instancia del chip 3 (compartido entre requests)
+        private static readonly object candadoLogInstanciaChip3 = new object();
+        private static string ultimoEstadoLogueadoChip3 = string.Empty;
+        private static DateTime ultimoLogEstadoChip3 = DateTime.MinValue;
+
+        // Control de frecuencia del correo de aviso de sesión caída y del log de respuestas del SP de envío
+        private static readonly object candadoCorreoInstanciaChip3 = new object();
+        private static DateTime ultimoCorreoInstanciaChip3 = DateTime.MinValue;
+        private static readonly object candadoLogRespuestaWzap = new object();
+        private static readonly Dictionary<string, DateTime> ultimoLogRespuestaWzap = new Dictionary<string, DateTime>();
+
         #endregion
 
         #region Constructor
@@ -216,9 +227,186 @@ namespace TorreControl.BLL
             bool chip3Habilitado = esGrupoTorre || ConfigurationManager.AppSettings["whatsappChip3Individuales"] == "1";
 
             if (chip3Habilitado && !string.IsNullOrEmpty(instancia) && !string.IsNullOrEmpty(token))
-                this.spWtspSendMessageDAL.EnviarMensajeWhatsappEx(instancia, token, destino, mensaje);
+            {
+                // Validación previa de la sesión del chip 3 (appSettings whatsappValidarInstancia: 0/ausente = apagado)
+                if (!InstanciaChip3Permitida(instancia, token, destino, mensaje))
+                    return;
+
+                var respuesta = this.spWtspSendMessageDAL.EnviarMensajeWhatsappEx(instancia, token, destino, mensaje);
+                RegistrarRespuestaEnvioWhatsapp(destino, respuesta);
+            }
             else
-                this.spWtspSendMessageDAL.EnviarMensajeWhatsapp(destino, mensaje);
+            {
+                var respuesta = this.spWtspSendMessageDAL.EnviarMensajeWhatsapp(destino, mensaje);
+                RegistrarRespuestaEnvioWhatsapp(destino, respuesta);
+            }
+        }
+
+        /// <summary>
+        /// Deja en el log la respuesta que devuelve el SP de envío (columna RESPUESTA), solo si appSettings
+        /// whatsappLogRespuesta = "1". No altera el flujo: nunca lanza excepción ni bloquea. Para no llenar el log en una
+        /// ráfaga, cada texto distinto de respuesta se registra como máximo una vez cada 10 minutos ("ok" una vez por hora).
+        /// Sirve para conocer qué responde el proveedor, p.ej. con la sesión del chip cerrada.
+        /// </summary>
+        /// <param name="destino">ID de grupo o teléfono al que se envió</param>
+        /// <param name="respuesta">Texto devuelto por el SP; null si no devolvió filas</param>
+        private void RegistrarRespuestaEnvioWhatsapp(string destino, string respuesta)
+        {
+            try
+            {
+                if (ConfigurationManager.AppSettings["whatsappLogRespuesta"] != "1")
+                    return;
+
+                var texto = string.IsNullOrWhiteSpace(respuesta) ? "(sin respuesta)" : respuesta.Replace("\r", " ").Replace("\n", " ").Trim();
+                if (texto.Length > 300)
+                    texto = texto.Substring(0, 300);
+
+                var esOk = string.Equals(texto, "ok", StringComparison.OrdinalIgnoreCase);
+                var minutos = esOk ? 60 : 10;
+                var clave = texto.Length > 100 ? texto.Substring(0, 100) : texto;
+
+                lock (candadoLogRespuestaWzap)
+                {
+                    DateTime ultimo;
+                    if (ultimoLogRespuestaWzap.TryGetValue(clave, out ultimo) && (DateTime.Now - ultimo).TotalMinutes < minutos)
+                        return;
+
+                    if (ultimoLogRespuestaWzap.Count > 50)
+                        ultimoLogRespuestaWzap.Clear();
+
+                    ultimoLogRespuestaWzap[clave] = DateTime.Now;
+                }
+
+                RegistrarLogError("RespuestaWzap", string.Format("[RespuestaWzap v1] Destino {0}: respuesta del envío = {1}", destino, texto), false, "RespuestaEnvioWhatsapp");
+            }
+            catch
+            {
+                // El registro de la respuesta nunca debe afectar el envío
+            }
+        }
+
+        /// <summary>
+        /// Avisa por correo que la sesión de WhatsApp del chip 3 no está autenticada, a las direcciones de appSettings
+        /// correosAlertaWhatsapp (separadas por coma o punto y coma). Máximo un correo cada 30 minutos para no inundar
+        /// cuando llegan muchas alertas con la sesión caída. Si la clave no existe no envía nada. Nunca lanza excepción.
+        /// </summary>
+        /// <param name="instancia">Instancia de UltraMsg del chip 3</param>
+        /// <param name="detalle">Estado informado por UltraMsg (sin token)</param>
+        /// <param name="modo">Valor de whatsappValidarInstancia ("1" observar, "2" bloquear)</param>
+        private void AvisarInstanciaChip3Caida(string instancia, string detalle, string modo)
+        {
+            try
+            {
+                var lista = ConfigurationManager.AppSettings["correosAlertaWhatsapp"];
+                if (string.IsNullOrWhiteSpace(lista))
+                    return;
+
+                lock (candadoCorreoInstanciaChip3)
+                {
+                    if ((DateTime.Now - ultimoCorreoInstanciaChip3).TotalMinutes < 30)
+                        return;
+
+                    ultimoCorreoInstanciaChip3 = DateTime.Now;
+                }
+
+                var destinatarios = new List<string>();
+                var vistos = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var correo in lista.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var limpio = correo.Trim();
+                    if (limpio.Length > 0 && vistos.Add(limpio))
+                        destinatarios.Add(limpio);
+                }
+
+                if (destinatarios.Count == 0)
+                    return;
+
+                var cuerpo = new StringBuilder();
+                cuerpo.Append("<div style='font-family:Arial,Helvetica,sans-serif;color:#333333'>");
+                cuerpo.Append("<h3 style='margin:0 0 8px'>Torre de Control: WhatsApp sin sesión</h3>");
+                cuerpo.AppendFormat("<p>La sesión de WhatsApp de la instancia <strong>{0}</strong> (chip 3 Torre de Control) no está autenticada. Estado informado: <strong>{1}</strong>.</p>", instancia, detalle);
+                cuerpo.Append(modo == "2"
+                    ? "<p>Mientras siga así, las alertas no se envían por WhatsApp (quedan registradas en el log para reenviarlas).</p>"
+                    : "<p>Es probable que las alertas no estén llegando por WhatsApp hasta que se reinicie la sesión con el chip 3.</p>");
+                cuerpo.Append("<p>Hay que volver a iniciar sesión en la instancia. Este aviso se envía como máximo cada 30 minutos.</p>");
+                cuerpo.Append("</div>");
+
+                this.emailSenderDAL.EnviarCorreo(destinatarios, "Torre de Control: WhatsApp chip 3 sin sesión", cuerpo.ToString());
+            }
+            catch (Exception ex)
+            {
+                RegistrarLogError("ValidaInstancia", "[ValidaInstancia v1] Falla al enviar el correo de aviso de sesión caída: " + ex.Message, false, "ValidaInstanciaCorreo");
+            }
+        }
+
+        /// <summary>
+        /// Valida, antes de enviar por el chip 3, que la sesión de WhatsApp de la instancia esté abierta (UltraMsg).
+        /// Controlado por appSettings whatsappValidarInstancia: ausente o "0" = apagado (comportamiento anterior);
+        /// "1" = observar (consulta y deja el estado en el log, pero envía siempre); "2" = bloquear (no envía si UltraMsg
+        /// informa que la sesión no está autenticada). Si no se puede consultar el estado, siempre se envía. Nunca lanza excepción.
+        /// </summary>
+        /// <param name="instancia">Instancia de UltraMsg del chip 3</param>
+        /// <param name="token">Token de la instancia (nunca se escribe en el log)</param>
+        /// <param name="destino">ID de grupo o teléfono destino (para el log cuando se bloquea)</param>
+        /// <param name="mensaje">Texto del mensaje (solo el inicio se deja en el log cuando se bloquea)</param>
+        /// <returns>True si corresponde enviar; false solo en modo "2" con la sesión no autenticada</returns>
+        private bool InstanciaChip3Permitida(string instancia, string token, string destino, string mensaje)
+        {
+            try
+            {
+                var modo = ConfigurationManager.AppSettings["whatsappValidarInstancia"];
+                if (modo != "1" && modo != "2")
+                    return true;
+
+                string detalle;
+                var estado = UltraMsgChip.ObtenerEstado(instancia, token, out detalle);
+
+                RegistrarEstadoInstanciaChip3(instancia, estado, detalle, modo);
+
+                if (estado == EstadoInstanciaWhatsapp.NoDisponible)
+                    AvisarInstanciaChip3Caida(instancia, detalle, modo);
+
+                if (estado != EstadoInstanciaWhatsapp.NoDisponible || modo == "1")
+                    return true;
+
+                // Modo bloquear con la sesión caída: no se envía y queda registro para reenviar después
+                var inicio = string.IsNullOrEmpty(mensaje) ? string.Empty : mensaje.Replace("\r", " ").Replace("\n", " ");
+                if (inicio.Length > 80)
+                    inicio = inicio.Substring(0, 80);
+
+                RegistrarLogError("ValidaInstancia", string.Format("[ValidaInstancia v1] WhatsApp NO enviado a {0} (sesión {1}: {2}). Mensaje: {3}", destino, instancia, detalle, inicio), false, "NotificarWhatsappBloqueado");
+                return false;
+            }
+            catch
+            {
+                // Una falla de la validación nunca debe impedir el envío
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// Deja en el log el estado de la instancia del chip 3 sin llenarlo: un registro cuando cambia el estado,
+        /// o cada 10 minutos si no está disponible, o cada 60 minutos si está disponible (marca de que el chequeo corre)
+        /// </summary>
+        /// <param name="instancia">Instancia de UltraMsg del chip 3</param>
+        /// <param name="estado">Estado clasificado de la instancia</param>
+        /// <param name="detalle">Estado leído de UltraMsg o motivo de falla (sin token)</param>
+        /// <param name="modo">Valor de whatsappValidarInstancia ("1" observar, "2" bloquear)</param>
+        private void RegistrarEstadoInstanciaChip3(string instancia, EstadoInstanciaWhatsapp estado, string detalle, string modo)
+        {
+            var clave = estado + "|" + detalle;
+            var minutos = estado == EstadoInstanciaWhatsapp.Disponible ? 60 : 10;
+
+            lock (candadoLogInstanciaChip3)
+            {
+                if (clave == ultimoEstadoLogueadoChip3 && (DateTime.Now - ultimoLogEstadoChip3).TotalMinutes < minutos)
+                    return;
+
+                ultimoEstadoLogueadoChip3 = clave;
+                ultimoLogEstadoChip3 = DateTime.Now;
+            }
+
+            RegistrarLogError("ValidaInstancia", string.Format("[ValidaInstancia v1] Instancia {0}: {1} ({2}); modo {3}", instancia, detalle, estado, modo == "2" ? "bloquear" : "observar"), false, "ValidaInstanciaChip3");
         }
 
         /// <summary>

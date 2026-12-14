@@ -42,6 +42,7 @@
   <ItemGroup>
     <Compile Include="Contratos\IAlertaBLL.cs" />
     <Compile Include="Implementaciones\AlertaBLL.cs" />
+    <Compile Include="Implementaciones\UltraMsgChip.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
   </ItemGroup>
   <ItemGroup>
